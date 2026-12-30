@@ -1,0 +1,6 @@
+/// Read, clean up and write address books (vCard, `.vcf`). Pure: no file, network or clock access.
+Package {
+    name: "contacts"
+    version: "0.1.0"
+    caps: []
+}

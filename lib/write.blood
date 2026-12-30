@@ -1,0 +1,140 @@
+/// Writes vCard 3.0 and 4.0.
+namespace contacts
+
+@derive(Copy, Eq, Show)
+pub enum Version {
+    /// Understood by practically every phone and program.
+    V3,
+    /// Newer, with less support.
+    V4,
+}
+
+/// The longest line in bytes, without the line break (RFC 6350, section 3.2).
+priv const LINE_LENGTH: u64 = 75
+
+pub fn write(contacts: [Contact], version: Version) -> str {
+    let out = ""
+    for c in contacts { write_contact(mut out, c, version) }
+    out
+}
+
+priv fn write_contact(mut out: str, c: Contact, version: Version) {
+    let groups = Groups { used: [p.group.clone() for p in c.other if !p.group.is_empty()], next: 1 }
+    line(mut out, "BEGIN:VCARD")
+    line(mut out, if version is .V3 { "VERSION:3.0" } else { "VERSION:4.0" })
+    line(mut out, "FN:${escape(c.display_name())}")
+    let name = joined([c.family.clone(), c.given.clone(), c.middle.clone(), c.prefix.clone(), c.suffix.clone()])
+    if version is .V3 || name != ";;;;" { line(mut out, "N:$name") }
+    text(mut out, "NICKNAME", c.nickname)
+    if !blank(c.company) || !blank(c.department) {
+        line(mut out, if blank(c.department) { "ORG:${escape(c.company)}" } else { "ORG:${escape(c.company)};${escape(c.department)}" })
+    }
+    text(mut out, "TITLE", c.title)
+    for e in c.phones { labelled(mut out, mut groups, "TEL", e.label, version, escape(e.value)) }
+    for e in c.emails { labelled(mut out, mut groups, "EMAIL", e.label, version, escape(e.value)) }
+    for e in c.urls { labelled(mut out, mut groups, "URL", e.label, version, escape(e.value)) }
+    for a in c.addresses {
+        let value = joined([a.po_box.clone(), a.extended.clone(), a.street.clone(), a.city.clone(), a.state.clone(), a.postal_code.clone(), a.country.clone()])
+        labelled(mut out, mut groups, "ADR", a.label, version, value)
+    }
+    if c.birthday is .Some(date) { line(mut out, birthday_line(date, version)) }
+    if !c.categories.is_empty() { line(mut out, "CATEGORIES:${std.text.join([escape(x) for x in c.categories], ",")}") }
+    text(mut out, "NOTE", c.note)
+    for p in c.photos { line(mut out, photo_line(p, version)) }
+    text(mut out, "UID", c.uid)
+    for p in c.other { line(mut out, property_line(p)) }
+    line(mut out, "END:VCARD")
+}
+
+/// Hands out group names that the contact does not use yet.
+priv struct Groups {
+    used: Vec<str>
+    next: u64
+}
+
+fn Groups.take(mut g: Groups) -> str {
+    while g.used.contains("item${g.next}") { g.next += 1 }
+    g.next += 1
+    "item${g.next - 1}"
+}
+
+priv fn joined(parts: Vec<str>) -> str { std.text.join([escape(p) for p in parts], ";") }
+
+priv fn text(mut out: str, name: str, value: str) { if !blank(value) { line(mut out, "$name:${escape(value)}") } }
+
+priv fn labelled(mut out: str, mut groups: Groups, name: str, label: Label, version: Version, value: str) {
+    let kinds = [param_escape(k) for k in label.kinds]
+    let head = name.clone()
+    if version is .V3 && label.preferred { kinds.push("pref") }
+    if !kinds.is_empty() { head.push(";TYPE=${std.text.join(kinds, ",")}") }
+    if version is .V4 && label.preferred { head.push(";PREF=1") }
+    if label.custom.is_empty() { line(mut out, "$head:$value"); return }
+    let group = groups.take()
+    line(mut out, "$group.$head:$value")
+    line(mut out, "$group.X-ABLabel:${escape(label.custom)}")
+}
+
+priv fn birthday_line(d: Date, version: Version) -> str {
+    let month = pad(d.month.to_u32(), 2)
+    let day = pad(d.day.to_u32(), 2)
+    match (version, d.year) {
+        (.V4, 0) => "BDAY:--$month$day",
+        (.V4, _) => "BDAY:${pad(d.year.to_u32(), 4)}$month$day",
+        // Version 3.0 needs a year. This is Apple's way to say that it is unknown.
+        (.V3, 0) => "BDAY;X-APPLE-OMIT-YEAR=1604:1604-$month-$day",
+        (.V3, _) => "BDAY:${d.to_text()}",
+    }
+}
+
+priv fn photo_line(p: Photo, version: Version) -> str {
+    if !p.url.is_empty() { return if version is .V3 { "PHOTO;VALUE=uri:${p.url}" } else { "PHOTO:${p.url}" } }
+    if version is .V4 { return "PHOTO:data:${if p.media_type.is_empty() { "image/jpeg" } else { p.media_type.clone() }};base64,${p.base64}" }
+    if p.media_type.is_empty() { return "PHOTO;ENCODING=b:${p.base64}" }
+    let kind = if std.text.starts_with(p.media_type, "image/") { p.media_type[6..].clone() } else { p.media_type.clone() }
+    "PHOTO;ENCODING=b;TYPE=${std.text.ascii_upper_str(kind)}:${p.base64}"
+}
+
+priv fn property_line(p: Property) -> str {
+    let out = if p.group.is_empty() { "" } else { "${p.group}." }
+    out.push(p.name)
+    for param in p.params { out.push(";${param.name}=${std.text.join([param_escape(v) for v in param.values], ",")}") }
+    out.push(":${p.value}")
+    out
+}
+
+/// RFC 6868, and quotes around values that contain a separator.
+priv fn param_escape(value: str) -> str {
+    let out = ""
+    let quote = false
+    for c in value.chars() {
+        match c {
+            '^' => out.push("^^"),
+            '"' => out.push("^'"),
+            '\n' => out.push("^n"),
+            ';' | ':' | ',' => {
+                quote = true
+                out.push_char(c)
+            },
+            _ => out.push_char(c),
+        }
+    }
+    if quote { "\"$out\"" } else { out }
+}
+
+/// Splits long lines, never inside a character. A line break in the content is always escaped, so
+/// no value can end its line and start another one.
+priv fn line(mut out: str, raw: str) {
+    let content = std.text.replace(std.text.replace(raw, "\r", ""), "\n", "\\n")
+    let room = LINE_LENGTH
+    let from: u64 = 0
+    while content.len() - from > room {
+        let to = from + room
+        while !content.is_char_boundary(to) { to -= 1 }
+        out.push(content[from..to])
+        out.push("\r\n ")
+        from = to
+        room = LINE_LENGTH - 1
+    }
+    out.push(content[from..])
+    out.push("\r\n")
+}

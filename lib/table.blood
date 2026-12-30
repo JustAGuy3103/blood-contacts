@@ -1,0 +1,60 @@
+/// Address books as a table for spreadsheets.
+namespace contacts
+
+/// CSV with one row per contact, and as many phone, email and address columns as needed.
+pub fn to_csv(contacts: [Contact]) -> str {
+    let phones: u64 = 0
+    let emails: u64 = 0
+    let addresses: u64 = 0
+    for c in contacts {
+        phones = std.num.max(phones, c.phones.len())
+        emails = std.num.max(emails, c.emails.len())
+        addresses = std.num.max(addresses, c.addresses.len())
+    }
+    let header: Vec<str> = ["Name", "Given Name", "Family Name", "Company", "Department", "Title", "Birthday"]
+    for i in 1..=phones { header.push("Phone $i"); header.push("Phone $i Label") }
+    for i in 1..=emails { header.push("Email $i"); header.push("Email $i Label") }
+    for i in 1..=addresses { header.push("Address $i"); header.push("Address $i Label") }
+    header.push("Categories")
+    header.push("Note")
+    let out = ""
+    row(mut out, header)
+    for c in contacts {
+        let birthday = if c.birthday is .Some(d) { d.to_text() } else { "" }
+        let cells: Vec<str> = [c.display_name(), c.given.clone(), c.family.clone(), c.company.clone(), c.department.clone(), c.title.clone(), birthday]
+        for i in 0..phones { entry_cells(mut cells, c.phones, i) }
+        for i in 0..emails { entry_cells(mut cells, c.emails, i) }
+        for i in 0..addresses {
+            cells.push(if i < c.addresses.len() { c.addresses[i].to_text() } else { "" })
+            cells.push(if i < c.addresses.len() { c.addresses[i].label.to_text() } else { "" })
+        }
+        cells.push(std.text.join(c.categories, ", "))
+        cells.push(c.note.clone())
+        row(mut out, cells)
+    }
+    out
+}
+
+/// The chosen name if there is one, or else what it is for.
+pub fn Label.to_text(l: Label) -> str { if l.custom.is_empty() { std.text.join(l.kinds, ", ") } else { l.custom.clone() } }
+
+/// On one line.
+pub fn Address.to_text(a: Address) -> str {
+    let city = "${a.postal_code} ${a.city}".trim()
+    let parts = [a.po_box.clone(), a.extended.clone(), a.street.clone(), city, a.state.clone(), a.country.clone()]
+    std.text.replace(std.text.join([p.clone() for p in parts if !blank(p)], ", "), "\n", ", ")
+}
+
+priv fn entry_cells(mut cells: Vec<str>, list: Vec<Entry>, i: u64) {
+    cells.push(if i < list.len() { list[i].value.clone() } else { "" })
+    cells.push(if i < list.len() { list[i].label.to_text() } else { "" })
+}
+
+priv fn row(mut out: str, cells: Vec<str>) {
+    for i in 0..cells.len() {
+        if i > 0 { out.push(",") }
+        let plain = std.text.find_byte_from(cells[i], 0) { b => b == ',' || b == '"' || b == '\n' || b == '\r' } is .None
+        out.push(if plain { cells[i].clone() } else { "\"${std.text.replace(cells[i], "\"", "\"\"")}\"" })
+    }
+    out.push("\r\n")
+}

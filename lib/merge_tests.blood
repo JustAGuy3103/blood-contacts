@@ -1,0 +1,68 @@
+namespace contacts
+
+priv fn person(name: str, phones: [str], emails: [str]) -> Contact {
+    Contact {
+        name: name.clone()
+        phones: [Entry { value: p.clone(), label: Label {} } for p in phones]
+        emails: [Entry { value: e.clone(), label: Label {} } for e in emails]
+    }
+}
+
+test "phone numbers in different spellings" {
+    for n in ["+49 171 5551234", "+49 (0)171 555-1234", "0049171/5551234", "0171 5551234"] { assert phone_key(n, "49") == "+491715551234" }
+    assert phone_key("0171 5551234", "") == "01715551234"
+    assert phone_key("110", "49") == "110"
+    assert phone_key("*100#", "49") == "*100#"
+}
+
+test "the same person is joined and keeps everything" {
+    let a = person("Ann Lee", ["0171 5551234"], [])
+    a.note = "from phone"
+    let b = Contact { given: "ann", family: "LEE", company: "Shop", note: "from work", phones: [Entry { value: "+491715551234", label: Label { kinds: ["cell"], preferred: true } }, Entry { value: "030 1", label: Label {} }] }
+    let out = merge_duplicates([a.clone(), b.clone()], "49")
+    assert out.len() == 1
+    assert out[0].name == "Ann Lee" && out[0].company == "Shop" && out[0].note == "from phone\nfrom work"
+    assert [p.value.clone() for p in out[0].phones] == ["0171 5551234", "030 1"]
+    assert out[0].phones[0].label == Label { kinds: ["cell"], preferred: true }
+    assert merge_duplicates([a, b], "").len() == 2
+}
+
+test "different people stay separate" {
+    let ann = person("Ann Lee", ["1"], [])
+    assert merge_duplicates([ann.clone(), person("Ann Lee", ["2"], [])], "").len() == 2
+    assert merge_duplicates([ann, person("Bob Lee", ["1"], [])], "").len() == 2
+    let at_shop = Contact { company: "Shop", ..person("Ann Lee", ["1"], []) }
+    let at_bank = Contact { company: "Bank", ..person("Ann Lee", ["1"], []) }
+    assert merge_duplicates([at_shop, at_bank], "").len() == 2
+    let born = Contact { birthday: .Some(Date { year: 1990, month: 1, day: 1 }), ..person("Ann Lee", ["1"], []) }
+    let later = Contact { birthday: .Some(Date { year: 1991, month: 1, day: 1 }), ..person("Ann Lee", ["1"], []) }
+    assert merge_duplicates([born, later], "").len() == 2
+    assert merge_duplicates([person("", ["1"], []), person("", ["1"], [])], "").len() == 2
+}
+
+test "chains are joined whatever the order" {
+    let a = person("Ann Lee", ["1"], [])
+    let b = person("Ann Lee", [], ["x@example.org"])
+    let both = person("Ann Lee", ["1"], ["X@example.org"])
+    for list in [[a.clone(), b.clone(), both.clone()], [both.clone(), a.clone(), b.clone()], [b.clone(), both.clone(), a.clone()]] {
+        let out = merge_duplicates(list, "")
+        assert out.len() == 1 && out[0].phones.len() == 1 && out[0].emails.len() == 1
+    }
+}
+
+test "an entry without number or address joins its namesake" {
+    assert merge_duplicates([person("Ann Lee", ["1"], []), person("ann  lee", [], [])], "").len() == 1
+}
+
+test "two chosen labels for one number are both kept" {
+    let a = Contact { name: "A", phones: [Entry { value: "1", label: Label { custom: "Boat" } }] }
+    let b = Contact { name: "A", phones: [Entry { value: "1", label: Label { custom: "Hut" } }] }
+    assert merge_duplicates([a, b], "")[0].phones.len() == 2
+}
+
+test "differently split names are not mixed" {
+    let a = Contact { given: "Ann Lee", phones: [Entry { value: "1", label: Label {} }] }
+    let b = Contact { given: "Ann", family: "Lee", phones: [Entry { value: "1", label: Label {} }] }
+    let out = merge_duplicates([a, b], "")
+    assert out.len() == 1 && out[0].display_name() == "Ann Lee"
+}

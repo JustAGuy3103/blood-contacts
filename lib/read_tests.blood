@@ -1,0 +1,109 @@
+/// Each card is shaped like the output of a real program. Names and numbers are invented.
+namespace contacts
+
+priv fn only(card: str) -> Contact fails { ReadError } {
+    let book = read(std.bytes.of_str(card))?
+    assert book.contacts.len() == 1 && book.warnings.is_empty()
+    book.contacts[0].clone()
+}
+
+priv fn label(kinds: Vec<str>, custom: str, preferred: bool) -> Label {
+    Label { kinds: kinds.clone(), custom: custom.clone(), preferred }
+}
+
+test "iPhone" {
+    let c = only("BEGIN:VCARD\r\nVERSION:3.0\r\nPRODID:-//Apple Inc.//iPhone OS 26.1//EN\r\nN:Weiß;Jörg;Karl;Dr.;jun.\r\nFN:Dr. Jörg Karl Weiß jun.\r\nORG:Beispiel\\, Söhne & Co.;Einkauf;Team 2\r\nTEL;type=CELL;type=VOICE;type=pref:+49 171 5551234\r\nitem1.TEL:030 5550000\r\nitem1.X-ABLabel:Ferienhaus\r\nitem2.EMAIL;type=INTERNET:joerg@example.org\r\nitem2.X-ABLabel:_$$!<Other>!$$_\r\nitem3.ADR;type=HOME:;;Hauptstr. 5\\nHinterhaus;Köln;;50667;Deutschland\r\nitem3.X-ABADR:de\r\nBDAY;X-APPLE-OMIT-YEAR=1604:1604-05-17\r\nNOTE:Zeile 1\\nZeile 2\\; mit Zeichen\r\nEND:VCARD\r\n")?
+    assert c.name == "Dr. Jörg Karl Weiß jun." && c.given == "Jörg" && c.middle == "Karl" && c.family == "Weiß" && c.prefix == "Dr." && c.suffix == "jun."
+    assert c.company == "Beispiel, Söhne & Co." && c.department == "Einkauf, Team 2"
+    assert c.phones == [
+        Entry { value: "+49 171 5551234", label: label(["cell", "voice"], "", true) },
+        Entry { value: "030 5550000", label: label([], "Ferienhaus", false) },
+    ]
+    assert c.emails == [Entry { value: "joerg@example.org", label: label(["other"], "", false) }]
+    assert c.addresses == [Address { street: "Hauptstr. 5\nHinterhaus", city: "Köln", postal_code: "50667", country: "Deutschland", label: label(["home"], "", false) }]
+    assert c.birthday == .Some(Date { year: 0, month: 5, day: 17 })
+    assert c.note == "Zeile 1\nZeile 2; mit Zeichen"
+    assert [p.name.clone() for p in c.other] == ["PRODID", "X-ABADR"]
+}
+
+test "old Android phone: vCard 2.1 with quoted-printable" {
+    let c = only("BEGIN:VCARD\nVERSION:2.1\nN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:M=C3=BCller;J=C3=BCrgen;;;\nFN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:J=C3=BCrgen M=C3=BC=\nller\nTEL;CELL;PREF:0171-555-1234\nTEL;HOME;FAX:030 5550001\nADR;HOME:;;Weg 3, Hof;Ulm;;89073;\nNOTE;ENCODING=QUOTED-PRINTABLE:eins=0D=0Azwei, drei; C:\\neu\nEND:VCARD\n")?
+    assert c.name == "Jürgen Müller" && c.family == "Müller" && c.given == "Jürgen"
+    assert c.phones == [
+        Entry { value: "0171-555-1234", label: label(["cell"], "", true) },
+        Entry { value: "030 5550001", label: label(["home", "fax"], "", false) },
+    ]
+    assert c.addresses[0].street == "Weg 3, Hof"
+    assert c.note == "eins\nzwei, drei; C:\\neu"
+}
+
+test "Outlook: Windows-1252 text" {
+    let card = Vec.new<u8>()
+    card.push_bytes(b"BEGIN:VCARD\r\nVERSION:2.1\r\nN;LANGUAGE=de;CHARSET=Windows-1252:J")
+    card.push(0xE4)
+    card.push_bytes(b"ger;Tom\r\nNOTE:5 ")
+    card.push(0x80)
+    card.push_bytes(b"\r\nEND:VCARD\r\n")
+    let c = read(card)?.contacts[0].clone()
+    assert c.family == "Jäger" && c.note == "5 €"
+    assert c.display_name() == "Tom Jäger"
+}
+
+test "vCard 4.0" {
+    let c = only("BEGIN:VCARD\nVERSION:4.0\nFN:Ann Lee\nTEL;VALUE=uri;PREF=1;TYPE=\"voice,home\":tel:+1-555-0100\nEMAIL:mailto:ann@example.com\nBDAY:--0517\nPHOTO:data:image/png;base64,iVBORw0KGgo=\nEND:VCARD\n")?
+    assert c.phones == [Entry { value: "+1-555-0100", label: label(["voice", "home"], "", true) }]
+    assert c.emails[0].value == "ann@example.com"
+    assert c.birthday == .Some(Date { year: 0, month: 5, day: 17 })
+    assert c.photos == [Photo { media_type: "image/png", base64: "iVBORw0KGgo=" }]
+    assert c.photos[0].bytes()? == b"\x89PNG\r\n\x1A\n"
+}
+
+test "folded lines, even inside a character" {
+    let card = Vec.new<u8>()
+    card.push_bytes(b"\xEF\xBB\xBFBEGIN:VCARD\r\nVERSION:3.0\r\nFN:J\xC3\r\n \xBCrgen \r\n Lang\r\nPHOTO;ENCODING=b;TYPE=JPEG:/9j/\r\n 4AAQ\r\nEND:VCARD")
+    let book = read(card)?
+    assert book.warnings.is_empty()
+    assert book.contacts[0].name == "Jürgen Lang"
+    assert book.contacts[0].photos == [Photo { media_type: "image/jpeg", base64: "/9j/4AAQ" }]
+}
+
+test "old pictures without folding" {
+    let c = only("BEGIN:VCARD\nVERSION:2.1\nN:A;B\nPHOTO;JPEG;ENCODING=BASE64:/9j/\n4AAQ\nSkZJ\n\nTEL:1\nEND:VCARD\n")?
+    assert c.photos == [Photo { media_type: "image/jpeg", base64: "/9j/4AAQSkZJ" }]
+    assert c.phones[0].value == "1"
+}
+
+test "birthdays" {
+    for form in ["1990-05-17", "19900517", "1990-05-17T00:00:00Z", "19900517T120000"] {
+        assert only("BEGIN:VCARD\nVERSION:3.0\nFN:A\nBDAY:$form\nEND:VCARD\n")?.birthday == .Some(Date { year: 1990, month: 5, day: 17 })
+    }
+    for form in ["1990-13-17", "1990-05-32", "May 1990", "1990", ""] {
+        let c = only("BEGIN:VCARD\nVERSION:3.0\nFN:A\nBDAY:$form\nEND:VCARD\n")?
+        assert c.birthday is .None && c.other.len() == 1
+    }
+}
+
+test "problems become warnings and nothing readable is lost" {
+    let book = read(b"BEGIN:VCARD\nVERSION:3.0\nFN:One\nthis is not vCard\nBEGIN:VCARD\nVERSION:3.0\nFN:Two\nEND:VCARD\nTEL:5\nBEGIN:VCARD\nFN:Three\nTEL:3")?
+    assert [c.name.clone() for c in book.contacts] == ["One", "Two", "Three"]
+    assert book.contacts[2].phones[0].value == "3"
+    assert [w.line for w in book.warnings] == [4, 1, 9, 10]
+}
+
+test "other files are refused" {
+    for file in ["", "hello", "a: b\nc: d", "END:VCARD"] { assert (try read(std.bytes.of_str(file))) is .Err(_) }
+}
+
+test "any cut-off or damaged file is read without a trap" {
+    let file = b"BEGIN:VCARD\r\nVERSION:2.1\r\nN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:M=C3=BC=\r\nller;J\\;\\\r\nitem1.TEL;TYPE=\"a,b\":+49 1\r\nitem1.X-ABLabel:_$!<Home>!$_\r\nBDAY:--0517\r\nPHOTO:data:image/png;base64,AA==\r\nEND:VCARD\r\n"
+    let read_well: u64 = 0
+    for n in 0..file.len() {
+        if (try read(file[0..n])) is .Ok(_) { read_well += 1 }
+        let damaged = file.to_vec()
+        damaged[n] = 0xFF
+        if (try read(damaged)) is .Ok(_) { read_well += 1 }
+        damaged[n] = '\\'
+        if (try read(damaged)) is .Ok(_) { read_well += 1 }
+    }
+    assert read_well > 500
+}

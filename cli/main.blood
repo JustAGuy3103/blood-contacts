@@ -1,0 +1,102 @@
+/// `contacts list FILE...` and `contacts convert FILE... --output FILE`.
+namespace contacts_cli
+
+/// Read, clean up and convert address books (vCard, .vcf).
+@derive(cli.Command)
+@cli.Command(name: "contacts", version: "0.1.0", after_help: "Exit codes: 0 done, 2 failed.")
+pub enum Args {
+    @cli.Command(help: "Show the contacts of one or more files")
+    List {
+        @cli.Command(positional: true, help: "Address books (.vcf)")
+        files: Vec<str>,
+    },
+    @cli.Command(help: "Join address books into one file, for example: convert a.vcf b.vcf --merge --output all.vcf")
+    Convert {
+        @cli.Command(positional: true, help: "Address books (.vcf)")
+        files: Vec<str>,
+        @cli.Command(help: "The file to write. Its ending decides the format: .vcf, .csv or .json")
+        output: str,
+        @cli.Command(help: "Join contacts that are there twice")
+        merge: bool,
+        @cli.Command(help: "Your country code, for example 49, so that 0171... and +49171... are the same")
+        country: str = "",
+        @cli.Command(help: "Write the newer vCard 4.0 instead of 3.0")
+        v4: bool,
+        @cli.Command(help: "Replace the output file if it exists")
+        force: bool,
+    },
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        match cli.parse<Args>(std.os.args())? {
+            .List { files } => for c in load(files)? { std.sys.Stdio.write_out("${summary(c)}\n")? },
+            .Convert { files, output, merge, country, v4, force } => {
+                let format = format_of(output, v4)?
+                if !force && std.sys.Fs.exists(output)? { fail Problem { message: "$output exists already, use --force to replace it" } }
+                let all = load(files)?
+                let kept = if merge { contacts.merge_duplicates(all, country_digits(country)?) } else { all.clone() }
+                std.sys.write_text(output, format.render(kept))?
+                std.sys.Stdio.eprintln("contacts: wrote ${kept.len()} contacts to $output, ${all.len() - kept.len()} duplicates joined")
+            },
+        }
+        0
+    } catch {
+        Problem { message } => failed(message),
+        std.sys.IoError { path, kind } => failed("$path: ${std.sys.IoKind.message(kind)}"),
+        u => cli.report(u),
+    }
+}
+
+priv struct Problem { message: str }
+
+priv fn failed(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("contacts: $message")
+    2
+}
+
+/// Reads all files. Warnings go to standard error.
+priv fn load(files: Vec<str>) -> Vec<contacts.Contact> needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if files.is_empty() { fail Problem { message: "no files given, try: contacts list contacts.vcf" } }
+    let all: Vec<contacts.Contact> = []
+    for file in files {
+        let bytes = std.sys.Fs.read(file)?
+        let book = contacts.read(bytes) catch { contacts.ReadError { message } => fail Problem { message: "$file: $message" } }
+        for w in book.warnings { std.sys.Stdio.eprintln("$file:${w.line}: warning: ${w.message}") }
+        for c in move book.contacts { all.push(move c) }
+    }
+    all
+}
+
+priv fn summary(c: contacts.Contact) -> str {
+    let parts: Vec<str> = [c.display_name()]
+    if !c.company.is_empty() && c.company != parts[0] { parts.push(c.company.clone()) }
+    for e in c.phones { parts.push(e.value.clone()) }
+    for e in c.emails { parts.push(e.value.clone()) }
+    std.text.replace(std.text.join(parts, "  "), "\n", " ")
+}
+
+priv fn country_digits(country: str) -> str fails { Problem } {
+    let digits = std.text.replace(country, "+", "")
+    for c in digits.chars() { if c < '0' || c > '9' { fail Problem { message: "--country needs a number such as 49, not $country" } } }
+    digits
+}
+
+@derive(Copy)
+priv enum Format { Vcard { version: contacts.Version }, Csv, Json }
+
+priv fn format_of(file: str, v4: bool) -> Format fails { Problem } {
+    let lower = std.text.ascii_lower_str(file)
+    if std.text.ends_with(lower, ".vcf") { return .Vcard(if v4 { .V4 } else { .V3 }) }
+    if std.text.ends_with(lower, ".csv") { return .Csv }
+    if std.text.ends_with(lower, ".json") { return .Json }
+    fail Problem { message: "cannot tell the format of $file, use a name ending in .vcf, .csv or .json" }
+}
+
+priv fn Format.render(f: Format, list: Vec<contacts.Contact>) -> str {
+    match f {
+        .Vcard { version } => contacts.write(list, version),
+        .Csv => contacts.to_csv(list),
+        .Json => "${std.json.encode(list)}\n",
+    }
+}

@@ -1,0 +1,115 @@
+/// Finds contacts that are there twice and joins them without losing anything.
+namespace contacts
+
+/// Joins duplicates. Two contacts are the same person when they have the same name and share a
+/// phone number or an email address, or one of them has neither. Contacts whose company, title,
+/// nickname or birthday contradict each other stay separate. The result keeps the first `uid`.
+///
+/// `country_code`, for example `49`, makes `0171 5551234` and `+49 171 5551234` the same number.
+/// Leave it empty when the numbers are from different countries.
+pub fn merge_duplicates(contacts: [Contact], country_code: str) -> Vec<Contact> {
+    let out: Vec<Contact> = []
+    // Where the contacts of each name are in `out`, so that only namesakes are compared.
+    let namesakes = std.Map.new<str, Vec<u64>>()
+    for c in contacts {
+        let name = name_key(c)
+        let places = namesakes.get_cloned(name) ?? []
+        let target: Option<u64> = .None
+        for i in places { if target is .None && same_person(out[i], c, country_code) { target = .Some(i) } }
+        match target {
+            .Some(i) => out[i] = merged(out[i], c, country_code),
+            .None => {
+                places.push(out.len())
+                namesakes.insert(name, places)
+                out.push(c.clone())
+            },
+        }
+    }
+    // A joined contact knows more numbers and may now match another one.
+    if out.len() < contacts.len() { merge_duplicates(out, country_code) } else { out }
+}
+
+priv fn same_person(a: Contact, b: Contact, country_code: str) -> bool {
+    if name_key(a).is_empty() || name_key(a) != name_key(b) { return false }
+    if contradicts(a.company, b.company) || contradicts(a.department, b.department) || contradicts(a.title, b.title) || contradicts(a.nickname, b.nickname) || contradicts(a.prefix, b.prefix) || contradicts(a.suffix, b.suffix) { return false }
+    if a.birthday is .Some(x) { if b.birthday is .Some(y) { if x != y { return false } } }
+    let unreachable = (a.phones.is_empty() && a.emails.is_empty()) || (b.phones.is_empty() && b.emails.is_empty())
+    unreachable || shares(phone_keys(a, country_code), phone_keys(b, country_code)) || shares(email_keys(a), email_keys(b))
+}
+
+priv fn contradicts(a: str, b: str) -> bool { !blank(a) && !blank(b) && simple(a) != simple(b) }
+
+priv fn shares(a: Vec<str>, b: Vec<str>) -> bool {
+    for x in a { if !x.is_empty() && b.contains(x) { return true } }
+    false
+}
+
+/// Upper and lower case and extra blanks do not matter.
+priv fn simple(s: str) -> str { std.text.join(std.text.split_whitespace(std.text.lower(s)), " ") }
+
+/// Only real names count, so that two unnamed contacts of one company stay separate.
+priv fn name_key(c: Contact) -> str {
+    let parts = simple("${c.given} ${c.middle} ${c.family}")
+    if !parts.is_empty() { return parts }
+    if simple(c.name) == simple(c.company) { "" } else { simple(c.name) }
+}
+
+priv fn email_keys(c: Contact) -> Vec<str> { [simple(e.value) for e in c.emails] }
+
+priv fn phone_keys(c: Contact, country_code: str) -> Vec<str> { [phone_key(e.value, country_code) for e in c.phones] }
+
+/// `+49 (171) 555-1234`, `0049 171 5551234` and, with country code 49, `0171 5551234` become
+/// `+491715551234`.
+priv fn phone_key(number: str, country_code: str) -> str {
+    let digits = ""
+    // The zero in +49 (0)171 is only dialed inside the country.
+    let plain = if std.text.starts_with(number.trim_view(), "+") { std.text.replace(number, "(0)", "") } else { number.clone() }
+    for c in plain.chars() { if (c >= '0' && c <= '9') || c == '*' || c == '#' { digits.push_char(c) } }
+    if std.text.starts_with(plain.trim_view(), "+") { return "+$digits" }
+    if std.text.starts_with(digits, "00") { return "+${digits[2..]}" }
+    if !country_code.is_empty() && std.text.starts_with(digits, "0") { return "+$country_code${digits[1..]}" }
+    digits
+}
+
+priv fn merged(a: Contact, b: Contact, country_code: str) -> Contact {
+    let c = a.clone()
+    fill(mut c.name, b.name)
+    // Not part by part: "Ann Lee" as a first name and "Ann", "Lee" would become "Ann Lee Lee".
+    if blank(c.given) && blank(c.middle) && blank(c.family) {
+        c.given = b.given.clone()
+        c.middle = b.middle.clone()
+        c.family = b.family.clone()
+    }
+    fill(mut c.prefix, b.prefix)
+    fill(mut c.suffix, b.suffix)
+    fill(mut c.nickname, b.nickname)
+    fill(mut c.company, b.company)
+    fill(mut c.department, b.department)
+    fill(mut c.title, b.title)
+    fill(mut c.uid, b.uid)
+    if c.birthday is .None { c.birthday = b.birthday }
+    for e in b.phones { add_unless_known(mut c.phones, e) { v => phone_key(v, country_code) } }
+    for e in b.emails { add_unless_known(mut c.emails, e) { v => simple(v) } }
+    for e in b.urls { add_unless_known(mut c.urls, e) { v => v.trim() } }
+    for x in b.addresses { if !c.addresses.contains(x) { c.addresses.push(x.clone()) } }
+    for x in b.categories { if !c.categories.contains(x) { c.categories.push(x.clone()) } }
+    for x in b.photos { if !c.photos.contains(x) { c.photos.push(x.clone()) } }
+    for x in b.other { if !c.other.contains(x) { c.other.push(x.clone()) } }
+    if !std.text.contains(c.note, b.note) { add_line(mut c.note, b.note) }
+    c
+}
+
+priv fn fill(mut target: str, value: str) { if blank(target) { target = value.clone() } }
+
+/// Keeps one entry per number or address, with the labels of both.
+priv fn add_unless_known(mut list: Vec<Entry>, e: Entry, key: str -> str) {
+    let wanted = key(e.value)
+    for i in 0..list.len() {
+        if key(list[i].value) != wanted || contradicts(list[i].label.custom, e.label.custom) { continue }
+        for k in e.label.kinds { if !list[i].label.kinds.contains(k) { list[i].label.kinds.push(k.clone()) } }
+        if list[i].label.custom.is_empty() { list[i].label.custom = e.label.custom.clone() }
+        if e.label.preferred { list[i].label.preferred = true }
+        return
+    }
+    list.push(e.clone())
+}

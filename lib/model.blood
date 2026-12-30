@@ -1,0 +1,124 @@
+/// A contact, independent of the vCard version it came from.
+namespace contacts
+
+@derive(Eq, Show, std.Json)
+pub struct Contact {
+    /// The name to show.
+    pub name: str = ""
+    pub given: str = ""
+    pub middle: str = ""
+    pub family: str = ""
+    pub prefix: str = ""
+    pub suffix: str = ""
+    pub nickname: str = ""
+    pub company: str = ""
+    pub department: str = ""
+    pub title: str = ""
+    pub birthday: Option<Date> = .None
+    pub phones: Vec<Entry> = []
+    pub emails: Vec<Entry> = []
+    pub urls: Vec<Entry> = []
+    pub addresses: Vec<Address> = []
+    pub categories: Vec<str> = []
+    pub note: str = ""
+    pub photos: Vec<Photo> = []
+    pub uid: str = ""
+    /// Everything this library has no field for. It is written back, so nothing gets lost.
+    pub other: Vec<Property> = []
+}
+
+/// A phone number, email address or web address.
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    pub value: str
+    pub label: Label
+}
+
+/// What a phone number, email address or postal address is for.
+@derive(Eq, Show, std.Json)
+pub struct Label {
+    /// Lower case, for example `home`, `work`, `cell` or `fax`.
+    pub kinds: Vec<str> = []
+    /// A name the person chose, for example `Holiday home`.
+    pub custom: str = ""
+    pub preferred: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Address {
+    pub po_box: str = ""
+    pub extended: str = ""
+    pub street: str = ""
+    pub city: str = ""
+    pub state: str = ""
+    pub postal_code: str = ""
+    pub country: str = ""
+    pub label: Label
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Date {
+    /// 0 when only the day is known.
+    pub year: u16
+    pub month: u8
+    pub day: u8
+}
+
+/// Either the picture itself or a link to it.
+@derive(Eq, Show, std.Json)
+pub struct Photo {
+    /// For example `image/jpeg`. Empty when unknown.
+    pub media_type: str = ""
+    pub base64: str = ""
+    pub url: str = ""
+}
+
+/// The bytes of the picture. Empty for a link.
+pub fn Photo.bytes(p: Photo) -> Vec<u8> fails { std.Malformed } {
+    std.enc.base64_decode_vec(std.bytes.of_str(p.base64), .Standard)?
+}
+
+/// One vCard line, with folding and old encodings already undone.
+@derive(Eq, Show, std.Json)
+pub struct Property {
+    /// Lines with the same group belong together. Usually empty.
+    pub group: str = ""
+    /// Upper case.
+    pub name: str
+    pub params: Vec<Param> = []
+    /// Still escaped as in vCard 3.0 and 4.0.
+    pub value: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Param {
+    /// Upper case.
+    pub name: str
+    pub values: Vec<str>
+}
+
+/// `0000-05-17` when the year is unknown.
+pub fn Date.to_text(d: Date) -> str { "${pad(d.year.to_u32(), 4)}-${pad(d.month.to_u32(), 2)}-${pad(d.day.to_u32(), 2)}" }
+
+priv fn pad(n: u32, width: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for _ in digits.len()..std.num.max(width, digits.len()) { out.push("0") }
+    out.push(digits)
+    out
+}
+
+/// Whether nothing but blanks is in there.
+priv fn blank(s: str) -> bool { s.trim_view().is_empty() }
+
+/// The name, or the best replacement for it: company, email address or phone number.
+pub fn Contact.display_name(c: Contact) -> str {
+    if !blank(c.name) { return c.name.clone() }
+    let parts = [p.clone() for p in [c.prefix.clone(), c.given.clone(), c.middle.clone(), c.family.clone(), c.suffix.clone()] if !blank(p)]
+    if !parts.is_empty() { return std.text.join(parts, " ") }
+    if !blank(c.nickname) { return c.nickname.clone() }
+    if !blank(c.company) { return c.company.clone() }
+    for e in c.emails { if !blank(e.value) { return e.value.clone() } }
+    for p in c.phones { if !blank(p.value) { return p.value.clone() } }
+    ""
+}

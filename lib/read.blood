@@ -1,0 +1,243 @@
+/// Reads vCard 2.1, 3.0 and 4.0. Real address books are often slightly broken, so problems become
+/// warnings and everything readable is kept.
+namespace contacts
+
+@derive(Eq, Show)
+pub struct Book {
+    pub contacts: Vec<Contact>
+    pub warnings: Vec<Warning>
+}
+
+@derive(Eq, Show)
+pub struct Warning {
+    pub line: u64
+    pub message: str
+}
+
+/// The input has no contacts at all.
+@derive(Eq, Show)
+pub struct ReadError {
+    pub message: str
+}
+
+pub fn read(file: [u8]) -> Book fails { ReadError } {
+    let book = Book { contacts: [], warnings: [] }
+    let card: Vec<Property> = []
+    let open = false
+    let started: u64 = 0
+    let old = false
+    let seen = false
+    for line in logical_lines(file) {
+        let .Some(property) = parse_line(line.bytes, old) else {
+            if seen { book.warnings.push(Warning { line: line.number, message: "skipped a line that is not vCard: ${excerpt(line.bytes)}" }) }
+            continue
+        }
+        let marker = std.text.ascii_lower_str(property.value.trim())
+        if property.name == "BEGIN" && marker == "vcard" {
+            seen = true
+            if open {
+                book.warnings.push(Warning { line: started, message: "this contact has no END:VCARD" })
+                book.contacts.push(contact_from(std.mem.take(mut card)))
+            }
+            open = true
+            old = false
+            started = line.number
+        } else if property.name == "END" && marker == "vcard" {
+            if open { book.contacts.push(contact_from(std.mem.take(mut card))) }
+            open = false
+        } else if !open {
+            if seen { book.warnings.push(Warning { line: line.number, message: "skipped a line outside of a contact: ${excerpt(line.bytes)}" }) }
+        } else if property.name == "VERSION" {
+            old = marker == "2.1"
+        } else {
+            card.push(move property)
+        }
+    }
+    if open {
+        book.warnings.push(Warning { line: started, message: "the file ends in the middle of this contact" })
+        book.contacts.push(contact_from(move card))
+    }
+    if !seen { fail ReadError { message: "this is not a vCard file: BEGIN:VCARD is missing" } }
+    book
+}
+
+priv fn excerpt(line: [u8]) -> str {
+    let text = decode_text(line, "")
+    let out = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        if count == 40 { out.push("..."); break }
+        out.push_char(c)
+        count += 1
+    }
+    out
+}
+
+/// Turns the lines of one card into a contact. Which line fills which field is decided only here
+/// and, for the other direction, in `write.blood`.
+priv fn contact_from(move card: Vec<Property>) -> Contact {
+    let c = Contact {}
+    let labels = custom_labels(card)
+    for p in move card {
+        let label = label_of(p, labels)
+        match p.name {
+            "FN" => if c.name.is_empty() { c.name = unescape(p.value) } else { c.other.push(move p) },
+            "N" => {
+                let parts = split_value(p.value, ';')
+                c.family = part(parts, 0, " ")
+                c.given = part(parts, 1, " ")
+                c.middle = part(parts, 2, " ")
+                c.prefix = part(parts, 3, " ")
+                c.suffix = part(parts, 4, " ")
+            },
+            "NICKNAME" => if c.nickname.is_empty() { c.nickname = unescape(p.value) } else { c.other.push(move p) },
+            "ORG" => if c.company.is_empty() && c.department.is_empty() {
+                let parts = split_value(p.value, ';')
+                c.company = unescape(parts[0])
+                c.department = std.text.join([unescape(parts[i]) for i in 1..parts.len() if !blank(parts[i])], ", ")
+            } else { c.other.push(move p) },
+            "TITLE" => if c.title.is_empty() { c.title = unescape(p.value) } else { c.other.push(move p) },
+            "NOTE" => add_line(mut c.note, unescape(p.value)),
+            "UID" => c.uid = unescape(p.value),
+            "TEL" => add_entry(mut c.phones, without_scheme(unescape(p.value), "tel:"), label),
+            "EMAIL" => add_entry(mut c.emails, without_scheme(unescape(p.value), "mailto:"), label),
+            "URL" => add_entry(mut c.urls, unescape(p.value), label),
+            "ADR" => {
+                let parts = split_value(p.value, ';')
+                let address = Address {
+                    po_box: part(parts, 0, ", "),
+                    extended: part(parts, 1, ", "),
+                    street: part(parts, 2, ", "),
+                    city: part(parts, 3, ", "),
+                    state: part(parts, 4, ", "),
+                    postal_code: part(parts, 5, ", "),
+                    country: part(parts, 6, ", "),
+                    label,
+                }
+                if !address.is_blank() { c.addresses.push(move address) }
+            },
+            "CATEGORIES" => for item in split_value(p.value, ',') {
+                let name = unescape(item)
+                if !blank(name) && !c.categories.contains(name) { c.categories.push(name) }
+            },
+            "BDAY" => match parse_date(p) {
+                .Some(date) if c.birthday is .None => c.birthday = .Some(date),
+                _ => c.other.push(move p),
+            },
+            "PHOTO" => c.photos.push(photo_from(p)),
+            "X-ABLABEL" => if !names_a_label(p, labels) { c.other.push(move p) },
+            _ => if !p.value.is_empty() { c.other.push(move p) },
+        }
+    }
+    c
+}
+
+pub fn Address.is_blank(a: Address) -> bool {
+    blank(a.po_box) && blank(a.extended) && blank(a.street) && blank(a.city) && blank(a.state) && blank(a.postal_code) && blank(a.country)
+}
+
+priv fn part(parts: Vec<str>, index: u64, separator: str) -> str {
+    if index >= parts.len() { return "" }
+    std.text.join([unescape(item) for item in split_value(parts[index], ',') if !item.is_empty()], separator)
+}
+
+priv fn add_line(mut text: str, line: str) {
+    if blank(line) { return }
+    if !text.is_empty() { text.push("\n") }
+    text.push(line)
+}
+
+priv fn add_entry(mut list: Vec<Entry>, value: str, label: Label) {
+    if !blank(value) { list.push(Entry { value: value.trim(), label: label.clone() }) }
+}
+
+priv fn without_scheme(value: str, scheme: str) -> str {
+    if std.text.starts_with(std.text.ascii_lower_str(value), scheme) { value[scheme.len()..].clone() } else { value.clone() }
+}
+
+/// Apple writes a chosen label as a second line of the same group: `item1.X-ABLabel:Holiday home`.
+priv fn custom_labels(card: Vec<Property>) -> Vec<(str, str)> {
+    let labelled = [p.group.clone() for p in card if !p.group.is_empty() && takes_label(p.name)]
+    [
+        (p.group.clone(), unescape(p.value))
+        for p in card
+        if p.name == "X-ABLABEL" && labelled.contains(p.group)
+    ]
+}
+
+priv fn takes_label(name: str) -> bool { name == "TEL" || name == "EMAIL" || name == "URL" || name == "ADR" }
+
+priv fn names_a_label(p: Property, labels: Vec<(str, str)>) -> bool {
+    for l in labels { if l.0 == p.group { return true } }
+    false
+}
+
+priv fn label_of(p: Property, labels: Vec<(str, str)>) -> Label {
+    let label = Label {}
+    for param in p.params {
+        if param.name == "PREF" { label.preferred = true }
+        if param.name != "TYPE" { continue }
+        for value in param.values {
+            let kind = std.text.ascii_lower_str(value)
+            if kind == "pref" {
+                label.preferred = true
+            } else if !kind.is_empty() && kind != "internet" && !label.kinds.contains(kind) {
+                label.kinds.push(kind)
+            }
+        }
+    }
+    for l in labels {
+        if l.0 != p.group || p.group.is_empty() { continue }
+        // Apple marks its own standard names like this: _$!<Home>!$_
+        if std.text.starts_with(l.1, "_$$!<") && std.text.ends_with(l.1, ">!$$_") && l.1.len() > 8 {
+            let text = l.1.clone()
+            let kind = std.text.ascii_lower_str(text[4..text.len() - 4].clone())
+            if !label.kinds.contains(kind) { label.kinds.push(kind) }
+        } else {
+            label.custom = l.1.clone()
+        }
+    }
+    label
+}
+
+/// Understands `1990-05-17`, `19900517`, `--0517` and `--05-17`, each also with a time after it.
+priv fn parse_date(p: Property) -> Option<Date> {
+    let text = p.value.trim()
+    let end = std.text.find(std.text.ascii_lower_str(text), "t") ?? text.len()
+    let digits: Vec<u32> = []
+    for b in std.bytes.of_str(text[0..end]) {
+        if b >= '0' && b <= '9' { digits.push((b - '0').to_u32()) } else if b != '-' { return .None }
+    }
+    let no_year = std.text.starts_with(text, "--")
+    if digits.len() != (if no_year { 4 } else { 8 }) { return .None }
+    let n = digits.len()
+    let month = digits[n - 4] * 10 + digits[n - 3]
+    let day = digits[n - 2] * 10 + digits[n - 1]
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let year: u32 = if no_year { 0 } else { digits[0] * 1000 + digits[1] * 100 + digits[2] * 10 + digits[3] }
+    // Apple has no notation for an unknown year and names the year that stands for it.
+    let unknown = no_year || p.param("X-APPLE-OMIT-YEAR") == "$year"
+    .Some(Date { year: if unknown { 0 } else { year.to_u16() }, month: month.to_u8(), day: day.to_u8() })
+}
+
+priv fn photo_from(p: Property) -> Photo {
+    let lower = std.text.ascii_lower_str(p.value)
+    if std.text.starts_with(lower, "data:") {
+        let comma = std.text.find(p.value, ",") ?? p.value.len()
+        let head = p.value[5..comma].clone()
+        let at = std.text.find(std.text.ascii_lower_str(head), ";base64") ?? head.len()
+        if at < head.len() && comma < p.value.len() {
+            return Photo { media_type: std.text.ascii_lower_str(head[0..at].clone()), base64: p.value[comma + 1..].clone() }
+        }
+    }
+    if p.param("ENCODING") == "b" { return Photo { media_type: media_type(p.param("TYPE")), base64: p.value.clone() } }
+    Photo { url: unescape(p.value) }
+}
+
+/// `JPEG` and `image/jpeg` mean the same.
+priv fn media_type(kind: str) -> str {
+    let lower = std.text.ascii_lower_str(kind)
+    if lower.is_empty() || std.text.contains(lower, "/") { return lower }
+    if lower == "jpg" { return "image/jpeg" }
+    "image/$lower"
+}

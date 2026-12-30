@@ -1,0 +1,94 @@
+namespace contacts
+
+priv fn full() -> Contact {
+    Contact {
+        name: "Dr. Zoë, \"Z\" Übel"
+        given: "Zoë"
+        middle: "Ann"
+        family: "Übel; von"
+        prefix: "Dr."
+        suffix: "M.A."
+        nickname: "Zo\\e"
+        company: "Müller, Meier & Co."
+        department: "Einkauf; Süd"
+        title: "Leiterin"
+        birthday: .Some(Date { year: 1985, month: 2, day: 9 })
+        phones: [
+            Entry { value: "+49 171 5551234", label: Label { kinds: ["cell", "work"], preferred: true } },
+            Entry { value: "5550000", label: Label { custom: "Ferienhaus; unten: links" } },
+        ]
+        emails: [Entry { value: "zoe@example.org", label: Label { kinds: ["home"] } }]
+        urls: [Entry { value: "https://example.org/a;b,c", label: Label {} }]
+        addresses: [Address { street: "Hauptstr. 5, Hof\nHinterhaus", city: "Köln", postal_code: "50667", country: "Deutschland", label: Label { kinds: ["home"] } }]
+        categories: ["Familie", "A, B"]
+        note: "Ein sehr langer Text mit Ümläuten, damit die Zeile auf jeden Fall geteilt werden muss 🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂\nzweite Zeile"
+        photos: [Photo { media_type: "image/jpeg", base64: "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8U" }, Photo { url: "https://example.org/p.jpg" }]
+        uid: "urn:uuid:1"
+        other: [Property { group: "item1", name: "X-SOCIAL", params: [Param { name: "X-USER", values: ["a;b", "c\"d^"] }], value: "x\\,y" }]
+    }
+}
+
+test "everything survives writing and reading in both versions" {
+    for version in [Version.V3, Version.V4] {
+        let book = read(std.bytes.of_str(write([full()], version)))?
+        assert book.warnings.is_empty()
+        assert book.contacts == [full()]
+    }
+}
+
+test "birthdays without a year survive" {
+    let c = Contact { name: "A", birthday: .Some(Date { year: 0, month: 12, day: 3 }) }
+    for version in [Version.V3, Version.V4] { assert read(std.bytes.of_str(write([c.clone()], version)))?.contacts[0].birthday == c.birthday }
+}
+
+test "the exact text" {
+    let c = Contact { name: "Ann Lee", given: "Ann", family: "Lee", phones: [Entry { value: "1", label: Label { kinds: ["cell"], preferred: true } }] }
+    assert write([c.clone()], .V3) == "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann Lee\r\nN:Lee;Ann;;;\r\nTEL;TYPE=cell,pref:1\r\nEND:VCARD\r\n"
+    assert write([c], .V4) == "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ann Lee\r\nN:Lee;Ann;;;\r\nTEL;TYPE=cell;PREF=1:1\r\nEND:VCARD\r\n"
+}
+
+test "no line is longer than 75 bytes and no character is split" {
+    let longest: u64 = 0
+    // Every start position, so that the limit falls on each byte of the four-byte characters.
+    for start in 0..8 {
+        let note = ""
+        for _ in 0..start { note.push("x") }
+        for _ in 0..60 { note.push("🙂") }
+        for _ in 0..200 { note.push("x") }
+        for line in std.text.split(write([Contact { name: "A", note: note.clone() }], .V3), "\r\n") {
+            longest = std.num.max(longest, line.len())
+            for c in line.chars() { assert c == 'x' || c == '🙂' || c < 128 }
+        }
+        assert read(std.bytes.of_str(write([Contact { name: "A", note: note.clone() }], .V3)))?.contacts[0].note == note
+    }
+    assert longest == 75
+}
+
+test "a contact without a name gets the best replacement" {
+    let mail: Vec<Entry> = [Entry { value: "a@example.org", label: Label {} }]
+    assert Contact { given: "Ann", family: "Lee" }.display_name() == "Ann Lee"
+    assert Contact { company: "Shop", emails: mail.clone() }.display_name() == "Shop"
+    assert Contact { emails: mail.clone() }.display_name() == "a@example.org"
+    assert Contact {}.display_name() == ""
+}
+
+test "tables quote what needs it" {
+    let a = Contact { name: "Lee, Ann", note: "say \"hi\"\nbye", phones: [Entry { value: "1", label: Label { kinds: ["cell"] } }] }
+    let b = Contact { name: "Bob", birthday: .Some(Date { year: 1990, month: 5, day: 7 }) }
+    assert to_csv([a, b]) == "Name,Given Name,Family Name,Company,Department,Title,Birthday,Phone 1,Phone 1 Label,Categories,Note\r\n\"Lee, Ann\",,,,,,,1,cell,,\"say \"\"hi\"\"\nbye\"\r\nBob,,,,,,1990-05-07,,,,\r\n"
+}
+
+test "no value can start a new line" {
+    let evil = "x\r\nEND:VCARD\r\nBEGIN:VCARD\nFN:evil"
+    let c = Contact {
+        name: evil.clone()
+        phones: [Entry { value: evil.clone(), label: Label { kinds: [evil.clone()], custom: evil.clone() } }]
+        photos: [Photo { url: evil.clone() }, Photo { base64: evil.clone(), media_type: evil.clone() }]
+        uid: evil.clone()
+        other: [Property { name: "X-A", params: [Param { name: "X-B", values: [evil.clone()] }], value: evil.clone() }]
+    }
+    for version in [Version.V3, Version.V4] {
+        let book = read(std.bytes.of_str(write([c.clone()], version)))?
+        assert book.contacts.len() == 1 && book.warnings.is_empty()
+    }
+}
