@@ -74,6 +74,7 @@ other. Contacts without a name are never joined.
 | When contacts count as the same | `same_person` in `lib/merge.blood` |
 | Columns of the table | `lib/table.blood` |
 | Options and output formats of the program | `cli/main.blood` |
+| A new version | `version` in both `package.blood` files and in `cli/main.blood`, `--tag` in this file, and an entry in `CHANGELOG.md` |
 | Blood version | `toolchain` in `workspace.blood` |
 
 ## Tests
@@ -85,6 +86,10 @@ scripts/test-cli.py build/contacts
 
 The script needs the Python package `vobject`, an independent vCard library, and compares 300 random
 contacts in both directions.
+
+## Changes
+
+[CHANGELOG.md](CHANGELOG.md) lists what changed in each version and what does not work.
 
 ## License
 
